@@ -239,6 +239,126 @@ async fn connection_handles_share_schema_clock_and_accessors() {
     );
 }
 
+#[cfg(unix)]
+fn mode(path: &Path) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+
+    std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+}
+
+#[cfg(unix)]
+fn set_mode(path: &Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+}
+
+#[cfg(unix)]
+fn sidecar(path: &Path, suffix: &str) -> PathBuf {
+    PathBuf::from(format!("{}{suffix}", path.display()))
+}
+
+#[cfg(unix)]
+fn write_probe(db: &Db) {
+    db.run_now(|conn| {
+        conn.execute_batch("CREATE TABLE IF NOT EXISTS probe (value INTEGER)")
+            .map_err(during("create probe"))?;
+        conn.execute("INSERT INTO probe VALUES (1)", [])
+            .map_err(during("insert probe"))?;
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_new_database_and_its_sidecars_are_owner_only() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("storage.db");
+    let db = Db::open(&path).unwrap();
+    write_probe(&db);
+
+    assert_eq!(mode(&path), 0o600);
+    assert_eq!(mode(&sidecar(&path, "-wal")), 0o600);
+    assert_eq!(mode(&sidecar(&path, "-shm")), 0o600);
+}
+
+#[cfg(unix)]
+#[test]
+fn reopening_narrows_a_database_readable_by_other_users() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("storage.db");
+    write_probe(&Db::open(&path).unwrap());
+    let wal = sidecar(&path, "-wal");
+    let shm = sidecar(&path, "-shm");
+    std::fs::write(&wal, b"").unwrap();
+    std::fs::write(&shm, b"").unwrap();
+    for file in [&path, &wal, &shm] {
+        set_mode(file, 0o644);
+    }
+
+    let db = Db::open(&path).unwrap();
+    write_probe(&db);
+
+    for file in [&path, &wal, &shm] {
+        assert_eq!(mode(file), 0o600, "{}", file.display());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_shared_open_connection_narrows_a_database_readable_by_other_users() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("storage.db");
+    let first = Db::open(&path).unwrap();
+    write_probe(&first);
+    set_mode(&path, 0o644);
+
+    let second = Db::open(&path).unwrap();
+
+    assert!(Arc::ptr_eq(&first, &second));
+    assert_eq!(mode(&path), 0o600);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_symlinked_sidecar_leaves_its_target_alone() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("storage.db");
+    let target = directory.path().join("elsewhere");
+    std::fs::write(&target, b"").unwrap();
+    set_mode(&target, 0o644);
+    std::os::unix::fs::symlink(&target, sidecar(&path, "-wal")).unwrap();
+
+    restrict_to_owner(&path).unwrap();
+
+    assert_eq!(mode(&target), 0o644);
+}
+
+#[cfg(unix)]
+#[test]
+fn reopening_keeps_a_group_shared_database() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("storage.db");
+    write_probe(&Db::open(&path).unwrap());
+    set_mode(&path, 0o640);
+
+    write_probe(&Db::open(&path).unwrap());
+
+    assert_eq!(mode(&path), 0o640);
+}
+
+#[cfg(unix)]
+#[test]
+fn opening_a_directory_fails_without_changing_its_mode() {
+    let directory = tempfile::tempdir().unwrap();
+    set_mode(directory.path(), 0o755);
+
+    assert!(Db::open(directory.path()).is_err());
+
+    assert_eq!(mode(directory.path()), 0o755);
+}
+
 fn block_on<F: Future>(future: F) -> F::Output {
     let mut context = Context::from_waker(Waker::noop());
     let mut future = Box::pin(future);
