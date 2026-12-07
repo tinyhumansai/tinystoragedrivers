@@ -44,7 +44,7 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::crypto::{self, KEY_LEN, key_from_hex, key_to_hex};
 use crate::store::{SecretStore, require_utf8};
-use crate::task::{io_error, run_blocking};
+use crate::task::{IoContext, io_error, run_blocking};
 
 mod hex_key_source;
 mod migration;
@@ -165,7 +165,7 @@ impl EncryptedFileSecrets {
         };
         key_lock
             .verify()
-            .map_err(|e| io_error("verify the constructor key lock", e))?;
+            .io_context("verify the constructor key lock")?;
         Ok(Self::new(dir, key))
     }
 
@@ -211,8 +211,7 @@ impl SecretStore for EncryptedFileSecrets {
         run_blocking(move || {
             let lock = inner.lock()?;
             let map = inner.read_map_in(&lock.namespace)?;
-            lock.verify()
-                .map_err(|e| io_error("revalidate the read lock", e))?;
+            lock.verify().io_context("revalidate the read lock")?;
             Ok(map
                 .0
                 .get(&name)
@@ -236,7 +235,7 @@ impl SecretStore for EncryptedFileSecrets {
             };
             let (identity, ciphertext) = inner.snapshot_in(&lock.namespace)?;
             lock.verify()
-                .map_err(|e| io_error("revalidate the versioned read lock", e))?;
+                .io_context("revalidate the versioned read lock")?;
             let version = crate::version::version_from_parts(&[
                 &identity.0.to_be_bytes(),
                 &identity.1.to_be_bytes(),
@@ -257,11 +256,9 @@ impl SecretStore for EncryptedFileSecrets {
             let lock = inner.lock()?;
             let mut map = inner.read_map_in(&lock.namespace)?;
             map.0.insert(name, value.to_string());
-            lock.verify()
-                .map_err(|e| io_error("revalidate the write lock", e))?;
+            lock.verify().io_context("revalidate the write lock")?;
             inner.write_map_in(&lock.namespace, &map)?;
-            lock.verify()
-                .map_err(|e| io_error("verify the published lock", e))
+            lock.verify().io_context("verify the published lock")
         })
         .await
     }
@@ -302,10 +299,10 @@ impl SecretStore for EncryptedFileSecrets {
             }
             map.0.insert(name.clone(), value.to_string());
             lock.verify()
-                .map_err(|e| io_error("revalidate the conditional write lock", e))?;
+                .io_context("revalidate the conditional write lock")?;
             inner.write_map_in(&lock.namespace, &map)?;
             lock.verify()
-                .map_err(|e| io_error("verify the published conditional write", e))?;
+                .io_context("verify the published conditional write")?;
             let (identity, ciphertext) = inner.snapshot_in(&lock.namespace)?;
             Ok(crate::version::version_from_parts(&[
                 &identity.0.to_be_bytes(),
@@ -328,11 +325,9 @@ impl SecretStore for EncryptedFileSecrets {
                 return Ok(false);
             };
             removed.zeroize();
-            lock.verify()
-                .map_err(|e| io_error("revalidate the write lock", e))?;
+            lock.verify().io_context("revalidate the write lock")?;
             inner.write_map_in(&lock.namespace, &map)?;
-            lock.verify()
-                .map_err(|e| io_error("verify the published lock", e))?;
+            lock.verify().io_context("verify the published lock")?;
             Ok(true)
         })
         .await
@@ -345,8 +340,7 @@ impl SecretStore for EncryptedFileSecrets {
         run_blocking(move || {
             let lock = inner.lock()?;
             let map = inner.read_map_in(&lock.namespace)?;
-            lock.verify()
-                .map_err(|e| io_error("revalidate the read lock", e))?;
+            lock.verify().io_context("revalidate the read lock")?;
             Ok(map
                 .0
                 .keys()
@@ -380,19 +374,17 @@ impl Drop for SecretMap {
 
 impl Inner {
     fn snapshot_in(&self, namespace: &secure::Namespace) -> Result<(secure::Identity, Vec<u8>)> {
-        let name =
-            secure::file_name(&self.path).map_err(|e| io_error("admit the secrets file", e))?;
+        let name = secure::file_name(&self.path).io_context("admit the secrets file")?;
         let mut file = namespace
             .open_file(name, false)
-            .map_err(|e| io_error("open the versioned secrets file", e))?;
-        let identity = secure::identity(&file)
-            .map_err(|e| io_error("read the versioned secrets identity", e))?;
+            .io_context("open the versioned secrets file")?;
+        let identity = secure::identity(&file).io_context("read the versioned secrets identity")?;
         let mut ciphertext = Vec::new();
         file.read_to_end(&mut ciphertext)
-            .map_err(|e| io_error("read the versioned secrets file", e))?;
+            .io_context("read the versioned secrets file")?;
         namespace
             .verify()
-            .map_err(|e| io_error("revalidate the versioned secrets namespace", e))?;
+            .io_context("revalidate the versioned secrets namespace")?;
         Ok((identity, ciphertext))
     }
 
@@ -438,8 +430,7 @@ impl Inner {
         corrupt_identity: secure::Identity,
     ) -> Result<Option<SecretMap>> {
         static QUARANTINE_COUNTER: AtomicU64 = AtomicU64::new(0);
-        let name =
-            secure::file_name(&self.path).map_err(|e| io_error("admit the secret name", e))?;
+        let name = secure::file_name(&self.path).io_context("admit the secret name")?;
         let timestamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
@@ -460,9 +451,8 @@ impl Inner {
             tests::after_quarantine_absence_check(&archived);
             let source = namespace
                 .open_file(name, false)
-                .map_err(|error| io_error("revalidate the corrupt secrets file", error))?;
-            if secure::identity(&source)
-                .map_err(|error| io_error("identify the corrupt secrets file", error))?
+                .io_context("revalidate the corrupt secrets file")?;
+            if secure::identity(&source).io_context("identify the corrupt secrets file")?
                 != corrupt_identity
             {
                 return Err(StorageError::conflict(
@@ -473,9 +463,8 @@ impl Inner {
             tests::after_quarantine_source_check();
             let mut current = namespace
                 .open_file(name, false)
-                .map_err(|error| io_error("probe the corrupt secrets file", error))?;
-            if secure::identity(&current)
-                .map_err(|error| io_error("identify the corruption probe", error))?
+                .io_context("probe the corrupt secrets file")?;
+            if secure::identity(&current).io_context("identify the corruption probe")?
                 != corrupt_identity
             {
                 return Err(StorageError::conflict(
@@ -485,10 +474,10 @@ impl Inner {
             let mut current_bytes = Vec::new();
             current
                 .read_to_end(&mut current_bytes)
-                .map_err(|error| io_error("probe the corrupt secrets file", error))?;
+                .io_context("probe the corrupt secrets file")?;
             namespace
                 .verify()
-                .map_err(|error| io_error("revalidate the corruption probe", error))?;
+                .io_context("revalidate the corruption probe")?;
             if let Ok(json) = crypto::decrypt(&self.key, &current_bytes)
                 && let Ok(map) = serde_json::from_slice(&json)
             {
@@ -513,9 +502,8 @@ impl Inner {
             }
             let archived_file = namespace
                 .open_file(&archived, false)
-                .map_err(|error| io_error("verify the corruption archive", error))?;
-            if secure::identity(&archived_file)
-                .map_err(|error| io_error("identify the corruption archive", error))?
+                .io_context("verify the corruption archive")?;
+            if secure::identity(&archived_file).io_context("identify the corruption archive")?
                 != corrupt_identity
             {
                 Self::restore_replaced_source(namespace, &archived, name)?;
@@ -526,7 +514,7 @@ impl Inner {
             #[cfg(unix)]
             namespace
                 .sync()
-                .map_err(|error| io_error("persist the secrets quarantine", error))?;
+                .io_context("persist the secrets quarantine")?;
             return Ok(None);
         }
         Err(StorageError::backend(
@@ -549,7 +537,7 @@ impl Inner {
         #[cfg(unix)]
         namespace
             .sync()
-            .map_err(|error| io_error("persist the restored secrets file", error))?;
+            .io_context("persist the restored secrets file")?;
         Ok(())
     }
 
@@ -578,32 +566,31 @@ impl Inner {
 /// opened, or the advisory lock cannot be acquired.
 pub fn lock_file(lock_path: &Path) -> Result<Locked> {
     let namespace = open_parent(lock_path, true)?;
-    let name = secure::file_name(lock_path).map_err(|e| io_error("admit the lock name", e))?;
+    let name = secure::file_name(lock_path).io_context("admit the lock name")?;
     let file = match namespace.create_file(name) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => namespace
             .open_file(name, true)
-            .map_err(|e| io_error("open the lock file", e))?,
+            .io_context("open the lock file")?,
         Err(error) => return Err(io_error("create the lock file", error)),
     };
-    fs4::FileExt::lock(&file).map_err(|e| io_error("take the lock", e))?;
+    fs4::FileExt::lock(&file).io_context("take the lock")?;
     let lock = Locked {
         namespace,
         file,
         name: name.to_path_buf(),
     };
-    lock.verify()
-        .map_err(|e| io_error("verify the held lock", e))?;
+    lock.verify().io_context("verify the held lock")?;
     Ok(lock)
 }
 
 fn open_parent(path: &Path, create: bool) -> Result<secure::Namespace> {
-    secure::file_name(path).map_err(|e| io_error("admit the secret name", e))?;
+    secure::file_name(path).io_context("admit the secret name")?;
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    secure::Namespace::open(parent, create).map_err(|e| io_error("admit the secrets directory", e))
+    secure::Namespace::open(parent, create).io_context("admit the secrets directory")
 }
 
 #[cfg(test)]
@@ -651,26 +638,22 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
 #[cfg(unix)]
 pub fn sync_parent_dir(path: &Path) -> Result<()> {
     let namespace = open_parent(path, false)?;
-    namespace
-        .sync()
-        .map_err(|error| io_error("sync the parent directory", error))
+    namespace.sync().io_context("sync the parent directory")
 }
 
 fn write_atomic_in(namespace: &secure::Namespace, path: &Path, bytes: &[u8]) -> Result<()> {
-    let name = secure::file_name(path).map_err(|e| io_error("admit the secret name", e))?;
+    let name = secure::file_name(path).io_context("admit the secret name")?;
     match namespace.open_file(name, false) {
         Ok(_) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(io_error("admit the existing secrets file", error)),
     }
     let tmp_path = stage(path, bytes, &mut next_temp_seq)?;
-    let tmp_name =
-        secure::file_name(&tmp_path).map_err(|e| io_error("admit the staged name", e))?;
+    let tmp_name = secure::file_name(&tmp_path).io_context("admit the staged name")?;
     let staged = namespace
         .open_file(tmp_name, false)
-        .map_err(|e| io_error("verify the staged file", e))?;
-    let expected =
-        secure::identity(&staged).map_err(|e| io_error("read the staged identity", e))?;
+        .io_context("verify the staged file")?;
+    let expected = secure::identity(&staged).io_context("read the staged identity")?;
     drop(staged);
     #[cfg(test)]
     tests::after_staged_publication_identity();
@@ -682,28 +665,26 @@ fn write_atomic_in(namespace: &secure::Namespace, path: &Path, bytes: &[u8]) -> 
     #[cfg(unix)]
     namespace
         .sync()
-        .map_err(|e| io_error("persist the published secrets namespace", e))?;
+        .io_context("persist the published secrets namespace")?;
     let mut published = namespace
         .open_file(name, true)
-        .map_err(|e| io_error("verify the published file", e))?;
-    if secure::identity(&published).map_err(|e| io_error("read the published identity", e))?
-        != expected
-    {
+        .io_context("verify the published file")?;
+    if secure::identity(&published).io_context("read the published identity")? != expected {
         return Err(StorageError::conflict("published secrets identity changed"));
     }
     published
         .sync_all()
-        .map_err(|e| io_error("flush the published file", e))?;
+        .io_context("flush the published file")?;
     let mut observed = Vec::new();
     published
         .read_to_end(&mut observed)
-        .map_err(|e| io_error("read back the published file", e))?;
+        .io_context("read back the published file")?;
     if observed != bytes {
         return Err(StorageError::conflict("published secrets readback differs"));
     }
     namespace
         .verify()
-        .map_err(|e| io_error("verify the publication namespace", e))
+        .io_context("verify the publication namespace")
 }
 
 /// The next temp-file sequence number for this process.
@@ -800,16 +781,14 @@ fn create_key_file(path: &Path, lock: &secure::Locked) -> Result<Zeroizing<[u8; 
     let key = crypto::generate_key()?;
     let tmp_path = stage(path, key_to_hex(&key).as_bytes(), &mut next_temp_seq)?;
     lock.verify()
-        .map_err(|e| io_error("revalidate the key creation lock", e))?;
+        .io_context("revalidate the key creation lock")?;
     let published = publish_key(&tmp_path, path, key)?;
-    lock.verify()
-        .map_err(|e| io_error("verify the key creation lock", e))?;
+    lock.verify().io_context("verify the key creation lock")?;
     Ok(published)
 }
 
 fn admit_existing_store(namespace: &secure::Namespace, path: &Path) -> Result<Vec<File>> {
-    let data_name =
-        secure::file_name(path).map_err(|e| io_error("admit existing store name", e))?;
+    let data_name = secure::file_name(path).io_context("admit existing store name")?;
     let mut store_lock = data_name.as_os_str().to_os_string();
     store_lock.push(".lock");
     let mut ledger = data_name.as_os_str().to_os_string();
@@ -821,8 +800,7 @@ fn admit_existing_store(namespace: &secure::Namespace, path: &Path) -> Result<Ve
         match namespace.open_file(name, name == Path::new(&store_lock)) {
             Ok(file) => {
                 if name == Path::new(&store_lock) {
-                    fs4::FileExt::lock(&file)
-                        .map_err(|e| io_error("lock existing secret store", e))?;
+                    fs4::FileExt::lock(&file).io_context("lock existing secret store")?;
                 }
                 admitted.push(file);
             }
@@ -832,7 +810,7 @@ fn admit_existing_store(namespace: &secure::Namespace, path: &Path) -> Result<Ve
     }
     namespace
         .verify()
-        .map_err(|e| io_error("verify existing secret store namespace", e))?;
+        .io_context("verify existing secret store namespace")?;
     Ok(admitted)
 }
 
@@ -847,37 +825,34 @@ fn publish_key(
     let namespace = match open_parent(path, false) {
         Ok(namespace) => namespace,
         Err(error) => {
-            let temporary = secure::file_name(tmp_path)
-                .map_err(|e| io_error("admit the staged key name", e))?;
+            let temporary = secure::file_name(tmp_path).io_context("admit the staged key name")?;
             source_namespace
                 .remove(temporary)
-                .map_err(|e| io_error("remove the rejected staged key", e))?;
+                .io_context("remove the rejected staged key")?;
             #[cfg(unix)]
             source_namespace
                 .sync()
-                .map_err(|e| io_error("persist staged key cleanup", e))?;
+                .io_context("persist staged key cleanup")?;
             return Err(error);
         }
     };
     if source_namespace
         .identity()
-        .map_err(|e| io_error("inspect the staged key namespace", e))?
+        .io_context("inspect the staged key namespace")?
         != namespace
             .identity()
-            .map_err(|e| io_error("inspect the key namespace", e))?
+            .io_context("inspect the key namespace")?
     {
         return Err(StorageError::conflict(
             "key publication requires one admitted directory",
         ));
     }
-    let temporary =
-        secure::file_name(tmp_path).map_err(|e| io_error("admit the staged key name", e))?;
-    let target = secure::file_name(path).map_err(|e| io_error("admit the key name", e))?;
+    let temporary = secure::file_name(tmp_path).io_context("admit the staged key name")?;
+    let target = secure::file_name(path).io_context("admit the key name")?;
     let staged = namespace
         .open_file(temporary, false)
-        .map_err(|e| io_error("retain the staged key identity", e))?;
-    let expected =
-        secure::identity(&staged).map_err(|e| io_error("inspect the staged key identity", e))?;
+        .io_context("retain the staged key identity")?;
+    let expected = secure::identity(&staged).io_context("inspect the staged key identity")?;
     #[cfg(test)]
     tests::after_staged_key_identity();
     let linked = namespace.link(temporary, target);
@@ -888,25 +863,22 @@ fn publish_key(
     #[cfg(unix)]
     namespace
         .sync()
-        .map_err(|e| io_error("persist key publication and staging cleanup", e))?;
+        .io_context("persist key publication and staging cleanup")?;
     match linked {
         Ok(()) => {
             let mut published = namespace
                 .open_file(target, true)
-                .map_err(|e| io_error("open the published key", e))?;
-            if secure::identity(&published)
-                .map_err(|e| io_error("inspect the published key identity", e))?
+                .io_context("open the published key")?;
+            if secure::identity(&published).io_context("inspect the published key identity")?
                 != expected
             {
                 return Err(StorageError::conflict("published key object changed"));
             }
-            published
-                .sync_all()
-                .map_err(|e| io_error("flush the published key", e))?;
+            published.sync_all().io_context("flush the published key")?;
             let mut hex = Zeroizing::new(String::new());
             published
                 .read_to_string(&mut hex)
-                .map_err(|e| io_error("read back the published key", e))?;
+                .io_context("read back the published key")?;
             let verified = key_from_hex(&hex)?;
             if *verified != *key {
                 return Err(StorageError::conflict("published key readback differs"));
@@ -935,7 +907,7 @@ fn read_key_file(path: &Path) -> std::io::Result<Zeroizing<String>> {
 }
 
 fn parse_key_file(read: std::io::Result<Zeroizing<String>>) -> Result<Zeroizing<[u8; KEY_LEN]>> {
-    let hex = read.map_err(|e| io_error("read the key file", e))?;
+    let hex = read.io_context("read the key file")?;
     key_from_hex(&hex)
 }
 

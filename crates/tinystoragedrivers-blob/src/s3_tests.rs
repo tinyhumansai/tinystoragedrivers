@@ -381,3 +381,21 @@ fn successful_multipart_stream_publishes_complete_content() {
     run(store.put_stream("large", chunks, expected.len() as u64, None)).unwrap();
     assert_eq!(run(store.get("large")).unwrap().unwrap().bytes, expected);
 }
+
+#[test]
+fn sealed_keys_beyond_the_prefixed_s3_limit_are_refused_without_a_write() {
+    let store = store();
+    let prefix = "_tsd/sealed/events/";
+    let key = format!(
+        "{prefix}{}",
+        "g".repeat(store.max_key_len() + 1 - prefix.len())
+    );
+    let error = run(store.put_sealed(&key, b"log".to_vec(), None)).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::InvalidInput);
+    assert_eq!(error.message(), "blob key exceeds S3 key limit");
+    assert_eq!(
+        run(store.get_sealed(&key)).unwrap_err().kind(),
+        ErrorKind::InvalidInput
+    );
+    assert_eq!(run(store.list_sealed(prefix)).unwrap(), Vec::new());
+}

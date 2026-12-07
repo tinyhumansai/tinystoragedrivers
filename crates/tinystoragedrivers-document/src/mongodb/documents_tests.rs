@@ -213,3 +213,18 @@ fn mongo_index_builders_validate_paths_and_skip_unsupported_nonunique_indexes() 
         .is_some()
     );
 }
+
+#[test]
+fn in_transaction_maps_an_ambiguous_failure_to_the_named_step() {
+    let error = Err::<(), _>(mongodb::error::Error::custom("private driver detail"))
+        .in_transaction("commit a document transaction")
+        .unwrap_err();
+    assert_eq!(
+        error.kind(),
+        tinystoragedrivers_types::ErrorKind::Unavailable
+    );
+    assert_eq!(
+        error.message(),
+        "MongoDB failed to commit a document transaction"
+    );
+}

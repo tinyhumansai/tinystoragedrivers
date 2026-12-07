@@ -106,3 +106,23 @@ fn deleting_a_blob_removes_sidecar_and_data_and_is_idempotent() {
     assert!(!paths.0.exists() && !paths.1.exists());
     delete_blob(dir.path(), &scope, "stream").unwrap();
 }
+
+#[tokio::test]
+async fn a_sealed_stream_whose_blob_is_gone_fails_reseal_and_read() {
+    use serde_json::json;
+    use tinystoragedrivers_api::StreamStore;
+
+    let (dir, scope, key) = setup();
+    let connection = tinystoragedrivers_connect::FileConnection::open(dir.path()).unwrap();
+    let streams = FileStreams::new(connection, scope.clone());
+    streams.append("stream", json!("entry")).await.unwrap();
+    streams.seal("stream").await.unwrap();
+    let (data, _) = blob_paths(dir.path(), &scope, &key);
+    std::fs::remove_file(&data).unwrap();
+
+    let error = streams.seal("stream").await.unwrap_err();
+    assert_eq!(error.kind(), tinystoragedrivers_types::ErrorKind::Backend);
+    assert_eq!(error.message(), "sealed stream has no blob");
+    let error = read_sealed(dir.path(), &scope, "stream").unwrap_err();
+    assert_eq!(error.message(), "sealed stream has no blob");
+}

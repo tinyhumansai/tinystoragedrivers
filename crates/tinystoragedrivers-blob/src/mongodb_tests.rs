@@ -69,6 +69,7 @@ async fn mongodb_blob_streams_scoped_ttl_and_paged_listing() {
         .unwrap();
     now.store(10_010, Ordering::SeqCst);
     assert!(store.get("temporary").await.unwrap().is_none());
+    assert!(store.head("temporary").await.unwrap().is_none());
     assert!(
         store
             .list_page("temporary", None, 10)

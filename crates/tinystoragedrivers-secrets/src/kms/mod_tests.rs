@@ -181,6 +181,7 @@ impl StorageBackend for FakeBackend {
 struct FakeKms {
     calls: AtomicUsize,
     fail: AtomicBool,
+    empty: AtomicBool,
 }
 #[async_trait]
 impl KmsClient for FakeKms {
@@ -189,6 +190,9 @@ impl KmsClient for FakeKms {
         self.calls.fetch_add(1, Ordering::SeqCst);
         if self.fail.load(Ordering::SeqCst) {
             return Err(StorageError::unavailable("fake outage"));
+        }
+        if self.empty.load(Ordering::SeqCst) {
+            return Ok(Vec::new());
         }
         Ok(format!(
             "{key_id}:{}:{}",
@@ -269,6 +273,28 @@ async fn kms_failure_never_creates_an_unencrypted_fallback() {
     let provider = KmsKeyProvider::new(storage.clone(), kms, "key", Duration::ZERO).unwrap();
     let scope = Scope::new("tenant").unwrap();
     assert!(provider.data_key_async(&scope).await.is_err());
+    assert!(
+        storage
+            .for_scope(&scope)
+            .unwrap()
+            .documents()
+            .get(ENVELOPE_COLLECTION, ENVELOPE_ID)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn an_empty_kms_wrapping_is_rejected_and_never_persisted() {
+    let storage: Arc<dyn StorageBackend> = Arc::new(FakeBackend::default());
+    let kms = Arc::new(FakeKms::default());
+    kms.empty.store(true, Ordering::SeqCst);
+    let provider = KmsKeyProvider::new(storage.clone(), kms, "key", Duration::ZERO).unwrap();
+    let scope = Scope::new("tenant").unwrap();
+    let error = provider.data_key_async(&scope).await.unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Crypto);
+    assert_eq!(error.message(), "kms returned an empty envelope");
     assert!(
         storage
             .for_scope(&scope)

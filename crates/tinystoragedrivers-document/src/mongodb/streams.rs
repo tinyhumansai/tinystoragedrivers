@@ -271,9 +271,7 @@ impl MongoStreams {
                 )
                 .session(&mut session)
                 .await
-                .map_err(|error| {
-                    transaction_conflict_error("record a stream truncation", error)
-                })?;
+                .in_stream_transaction("record a stream truncation")?;
             let last_id = last.get("_id").cloned().unwrap_or(Bson::Null);
             for row in rows {
                 let start = start_of(&row);
@@ -285,7 +283,7 @@ impl MongoStreams {
                         .delete_one(doc! {"_id": id})
                         .session(&mut session)
                         .await
-                        .map_err(|error| transaction_conflict_error("truncate a stream", error))?;
+                        .in_stream_transaction("truncate a stream")?;
                 } else if start.saturating_add(trimmed) < cut {
                     let next_trimmed = cut.min(end).saturating_sub(start);
                     let next_trimmed_i = i64::try_from(next_trimmed)
@@ -303,7 +301,7 @@ impl MongoStreams {
                         )
                         .session(&mut session)
                         .await
-                        .map_err(|error| transaction_conflict_error("truncate a stream", error))?;
+                        .in_stream_transaction("truncate a stream")?;
                 }
             }
             Ok(removed)
@@ -311,9 +309,10 @@ impl MongoStreams {
         .await;
         match result {
             Ok(removed) => {
-                session.commit_transaction().await.map_err(|error| {
-                    transaction_conflict_error("commit a stream truncation", error)
-                })?;
+                session
+                    .commit_transaction()
+                    .await
+                    .in_stream_transaction("commit a stream truncation")?;
                 Ok(removed)
             }
             Err(error) => {
@@ -376,7 +375,7 @@ impl MongoStreams {
                 .update_one(head_filter, doc! {"$inc": {"seal_epoch": 1_i64}})
                 .session(&mut session)
                 .await
-                .map_err(|error| transaction_conflict_error("hold a stream seal", error))?;
+                .in_stream_transaction("hold a stream seal")?;
             if held.matched_count != 1 {
                 return Err(StorageError::conflict("stream changed while sealing"));
             }
@@ -400,7 +399,7 @@ impl MongoStreams {
                 })
                 .session(&mut session)
                 .await
-                .map_err(|error| transaction_conflict_error("finish stream sealing", error))?;
+                .in_stream_transaction("finish stream sealing")?;
             Ok(())
         }
         .await;
@@ -408,7 +407,7 @@ impl MongoStreams {
             Ok(()) => session
                 .commit_transaction()
                 .await
-                .map_err(|error| transaction_conflict_error("commit a stream seal", error)),
+                .in_stream_transaction("commit a stream seal"),
             Err(error) => {
                 let _ = session.abort_transaction().await;
                 Err(error)
@@ -527,7 +526,7 @@ impl MongoStreams {
             )
             .session(session)
             .await
-            .map_err(|error| transaction_conflict_error("advance a stream generation", error))?;
+            .in_stream_transaction("advance a stream generation")?;
         if result.matched_count != 1 {
             return Err(StorageError::conflict("stream generation changed"));
         }
@@ -551,7 +550,7 @@ impl MongoStreams {
             Ok(()) => session
                 .commit_transaction()
                 .await
-                .map_err(|error| transaction_conflict_error(operation, error)),
+                .in_stream_transaction(operation),
             Err(error) => {
                 let _ = session.abort_transaction().await;
                 Err(error)
@@ -580,7 +579,7 @@ impl MongoStreams {
                 .find_one(self.head_filter(stream))
                 .session(&mut session)
                 .await
-                .map_err(|error| transaction_conflict_error("read a stream head", error))?
+                .in_stream_transaction("read a stream head")?
                 .and_then(|head| head.get_i64("g").ok())
                 .unwrap_or(0);
             let filter = doc! {"_scope": self.scope.as_str(), "s": stream, "g": generation};
@@ -589,7 +588,7 @@ impl MongoStreams {
                 .count_documents(filter.clone())
                 .session(&mut session)
                 .await
-                .map_err(|error| transaction_conflict_error("count stream segments", error))?;
+                .in_stream_transaction("count stream segments")?;
             if count == 0 {
                 return Ok((false, generation));
             }
@@ -599,7 +598,7 @@ impl MongoStreams {
                 .delete_many(filter)
                 .session(&mut session)
                 .await
-                .map_err(|error| transaction_conflict_error("delete stream segments", error))?;
+                .in_stream_transaction("delete stream segments")?;
             Ok((true, generation))
         }
         .await;
@@ -608,7 +607,7 @@ impl MongoStreams {
                 session
                     .commit_transaction()
                     .await
-                    .map_err(|error| transaction_conflict_error("commit a stream delete", error))?;
+                    .in_stream_transaction("commit a stream delete")?;
                 Ok(value)
             }
             Err(error) => {
@@ -643,7 +642,7 @@ impl MongoStreams {
                 .find_one(self.head_filter(stream))
                 .session(&mut session)
                 .await
-                .map_err(|error| transaction_conflict_error("read a stream head", error))?
+                .in_stream_transaction("read a stream head")?
                 .and_then(|head| head.get_i64("g").ok())
                 .unwrap_or(0);
             let filter = doc! {"_scope": self.scope.as_str(), "s": stream, "g": generation};
@@ -653,13 +652,10 @@ impl MongoStreams {
                 .with_options(FindOptions::builder().sort(doc! {"o": 1}).build())
                 .session(&mut session)
                 .await
-                .map_err(|error| transaction_conflict_error("read a sealed stream", error))?;
+                .in_stream_transaction("read a sealed stream")?;
             let mut marker = None;
             while let Some(row) = cursor.next(&mut session).await {
-                marker =
-                    Some(row.map_err(|error| {
-                        transaction_conflict_error("read a sealed stream", error)
-                    })?);
+                marker = Some(row.in_stream_transaction("read a sealed stream")?);
             }
             let Some(marker) = marker else {
                 return Ok(None);
@@ -676,15 +672,16 @@ impl MongoStreams {
                 .delete_many(filter)
                 .session(&mut session)
                 .await
-                .map_err(|error| transaction_conflict_error("delete a sealed stream", error))?;
+                .in_stream_transaction("delete a sealed stream")?;
             Ok(Some((generation, blob_key)))
         }
         .await;
         match result {
             Ok(value) => {
-                session.commit_transaction().await.map_err(|error| {
-                    transaction_conflict_error("commit a sealed-stream delete", error)
-                })?;
+                session
+                    .commit_transaction()
+                    .await
+                    .in_stream_transaction("commit a sealed-stream delete")?;
                 Ok(value)
             }
             Err(error) => {
@@ -775,14 +772,15 @@ impl MongoStreams {
                     .delete_many(filter)
                     .session(&mut session)
                     .await
-                    .map_err(|error| transaction_conflict_error("finish stream sealing", error))?;
+                    .in_stream_transaction("finish stream sealing")?;
                 Ok(())
             }
             .await;
             return match result {
-                Ok(()) => session.commit_transaction().await.map_err(|error| {
-                    transaction_conflict_error("commit sealed stream cleanup", error)
-                }),
+                Ok(()) => session
+                    .commit_transaction()
+                    .await
+                    .in_stream_transaction("commit sealed stream cleanup"),
                 Err(error) => {
                     let _ = session.abort_transaction().await;
                     Err(error)
@@ -1514,6 +1512,16 @@ fn transaction_conflict_error(
         StorageError::conflict("stream changed while sealing").with_source(error)
     } else {
         mongo_error(operation)(error)
+    }
+}
+
+trait InStreamTransaction<T> {
+    fn in_stream_transaction(self, operation: &'static str) -> Result<T>;
+}
+
+impl<T> InStreamTransaction<T> for mongodb::error::Result<T> {
+    fn in_stream_transaction(self, operation: &'static str) -> Result<T> {
+        self.map_err(|error| transaction_conflict_error(operation, error))
     }
 }
 

@@ -4,9 +4,9 @@
 //! It is an independent auxiliary file; legacy secret/key formats do not change.
 
 use super::{
-    Arc, EncryptedFileSecrets, File, Inner, Path, PathBuf, Read, Result, SecretMap, StorageError,
-    Zeroize, Zeroizing, crypto, fmt, io_error, open_parent, read_private, require_utf8,
-    run_blocking, secure, validate_name, write_atomic_in,
+    Arc, EncryptedFileSecrets, File, Inner, IoContext, Path, PathBuf, Read, Result, SecretMap,
+    StorageError, Zeroize, Zeroizing, crypto, fmt, io_error, open_parent, read_private,
+    require_utf8, run_blocking, secure, validate_name, write_atomic_in,
 };
 use serde::{Deserialize, Serialize};
 use sha2_11::{Digest, Sha256};
@@ -66,14 +66,13 @@ impl FileImportSource {
     pub fn open(path: impl Into<PathBuf>) -> Result<Self> {
         let path = path.into();
         let namespace = open_parent(&path, false)?;
-        let name =
-            secure::file_name(&path).map_err(|e| io_error("admit the import source name", e))?;
+        let name = secure::file_name(&path).io_context("admit the import source name")?;
         let mut file = namespace
             .open_file(name, false)
-            .map_err(|e| io_error("admit the import source", e))?;
+            .io_context("admit the import source")?;
         if file
             .metadata()
-            .map_err(|e| io_error("inspect the import source", e))?
+            .io_context("inspect the import source")?
             .len()
             > 1_048_576
         {
@@ -81,11 +80,10 @@ impl FileImportSource {
                 "import source exceeds the bounded file size",
             ));
         }
-        let identity = secure::identity(&file)
-            .map_err(|e| io_error("inspect the import source identity", e))?;
+        let identity = secure::identity(&file).io_context("inspect the import source identity")?;
         let namespace_identity = namespace
             .identity()
-            .map_err(|e| io_error("inspect the import namespace identity", e))?;
+            .io_context("inspect the import namespace identity")?;
         // Allocate the whole bounded buffer before any plaintext arrives:
         // a growing Vec would free earlier copies of it without zeroizing.
         let mut bytes = Zeroizing::new(vec![0_u8; 1_048_577]);
@@ -106,7 +104,7 @@ impl FileImportSource {
         bytes.truncate(used);
         namespace
             .verify()
-            .map_err(|e| io_error("verify the import namespace", e))?;
+            .io_context("verify the import namespace")?;
         Ok(Self(Arc::new(Source {
             path,
             namespace,
@@ -370,16 +368,15 @@ fn verify_source(source: &Source, name: &Path) -> Result<()> {
     let mut file = source
         .namespace
         .open_file(name, false)
-        .map_err(|e| io_error("verify the import source", e))?;
-    let id =
-        secure::identity(&file).map_err(|e| io_error("verify the import source identity", e))?;
+        .io_context("verify the import source")?;
+    let id = secure::identity(&file).io_context("verify the import source identity")?;
     let mut bytes = Zeroizing::new(Vec::new());
     (&mut file)
         .take(1_048_577)
         .read_to_end(&mut bytes)
-        .map_err(|e| io_error("verify the import source bytes", e))?;
-    let retained = secure::identity(&source.file)
-        .map_err(|e| io_error("verify retained import source identity", e))?;
+        .io_context("verify the import source bytes")?;
+    let retained =
+        secure::identity(&source.file).io_context("verify retained import source identity")?;
     if id != source.identity
         || retained != source.identity
         || digest(&bytes) != digest(&source.bytes)
@@ -389,7 +386,7 @@ fn verify_source(source: &Source, name: &Path) -> Result<()> {
     source
         .namespace
         .verify()
-        .map_err(|e| io_error("verify the import source namespace", e))
+        .io_context("verify the import source namespace")
 }
 
 fn reject_source_alias(
@@ -400,20 +397,19 @@ fn reject_source_alias(
 ) -> Result<()> {
     if namespace
         .identity()
-        .map_err(|e| io_error("inspect the import namespace", e))?
+        .io_context("inspect the import namespace")?
         != source.namespace_identity
     {
         return Ok(());
     }
-    let destination =
-        secure::file_name(&inner.path).map_err(|e| io_error("admit the import destination", e))?;
+    let destination = secure::file_name(&inner.path).io_context("admit the import destination")?;
     let mut lock = destination.as_os_str().to_os_string();
     lock.push(".lock");
     let ledger = ledger_path(inner);
     for reserved in [
         destination,
         Path::new(&lock),
-        secure::file_name(&ledger).map_err(|e| io_error("admit the import ledger", e))?,
+        secure::file_name(&ledger).io_context("admit the import ledger")?,
         Path::new(super::KEY_FILE_NAME),
         Path::new(".secret_key.lock"),
     ] {
@@ -426,8 +422,7 @@ fn reject_source_alias(
         // are properties of opened objects, never guessed by text folding.
         match namespace.open_file(reserved, false) {
             Ok(file) => {
-                if secure::identity(&file)
-                    .map_err(|e| io_error("inspect reserved import object", e))?
+                if secure::identity(&file).io_context("inspect reserved import object")?
                     == source.identity
                 {
                     return Err(StorageError::conflict(
@@ -450,8 +445,7 @@ fn prepare(
     value: &str,
 ) -> Result<VerifiedFileImport> {
     let namespace = open_parent(&inner.path, true)?;
-    let source_name =
-        secure::file_name(&source.path).map_err(|e| io_error("admit the import source name", e))?;
+    let source_name = secure::file_name(&source.path).io_context("admit the import source name")?;
     reject_source_alias(&inner, &namespace, &source, source_name)?;
     let lock = inner.lock()?;
     reject_source_alias(&inner, &lock.namespace, &source, source_name)?;
@@ -504,19 +498,16 @@ fn prepare(
         map.0.insert(name.to_string(), value.to_string());
         inner.write_map_in(&lock.namespace, &map)?;
     }
-    lock.verify()
-        .map_err(|e| io_error("revalidate the import lock", e))?;
+    lock.verify().io_context("revalidate the import lock")?;
     let destination = verify_destination(&inner, &lock.namespace, &intent, None)?;
     let destination_file = lock
         .namespace
         .open_file(
-            secure::file_name(&inner.path)
-                .map_err(|e| io_error("admit the destination receipt name", e))?,
+            secure::file_name(&inner.path).io_context("admit the destination receipt name")?,
             false,
         )
-        .map_err(|e| io_error("retain the acknowledged destination", e))?;
-    if secure::identity(&destination_file)
-        .map_err(|e| io_error("inspect the retained destination", e))?
+        .io_context("retain the acknowledged destination")?;
+    if secure::identity(&destination_file).io_context("inspect the retained destination")?
         != destination
     {
         return Err(StorageError::conflict(
@@ -526,7 +517,7 @@ fn prepare(
     let namespace = lock
         .namespace
         .identity()
-        .map_err(|e| io_error("verify the destination namespace identity", e))?;
+        .io_context("verify the destination namespace identity")?;
     #[cfg(unix)]
     let boundary = PublicationBoundary::UnixDirectorySync;
     #[cfg(windows)]
@@ -557,13 +548,11 @@ fn verify_destination(
     #[cfg(unix)] expected: Option<secure::Identity>,
     #[cfg(windows)] _expected: Option<secure::Identity>,
 ) -> Result<secure::Identity> {
-    let name = secure::file_name(&inner.path)
-        .map_err(|e| io_error("admit the imported destination name", e))?;
+    let name = secure::file_name(&inner.path).io_context("admit the imported destination name")?;
     let file = namespace
         .open_file(name, true)
-        .map_err(|e| io_error("verify the imported destination", e))?;
-    let id = secure::identity(&file)
-        .map_err(|e| io_error("verify the imported destination identity", e))?;
+        .io_context("verify the imported destination")?;
+    let id = secure::identity(&file).io_context("verify the imported destination identity")?;
     #[cfg(unix)]
     if expected.is_some_and(|expected| expected != id) {
         return Err(StorageError::conflict(
@@ -579,11 +568,11 @@ fn verify_destination(
         return Err(StorageError::conflict("imported destination value changed"));
     }
     file.sync_all()
-        .map_err(|e| io_error("flush the imported destination", e))?;
+        .io_context("flush the imported destination")?;
     #[cfg(unix)]
     namespace
         .sync()
-        .map_err(|e| io_error("persist the imported destination namespace", e))?;
+        .io_context("persist the imported destination namespace")?;
     Ok(id)
 }
 
@@ -647,7 +636,7 @@ fn cleanup_with_barrier(
     if lock
         .namespace
         .identity()
-        .map_err(|e| io_error("verify the cleanup namespace identity", e))?
+        .io_context("verify the cleanup namespace identity")?
         != namespace
     {
         return Err(StorageError::conflict(
@@ -670,8 +659,7 @@ fn cleanup_with_barrier(
     if intent.cleaned {
         return Ok(CleanupAcknowledgment::AlreadyCompleted);
     }
-    let original = secure::file_name(&source.path)
-        .map_err(|e| io_error("admit the cleanup source name", e))?;
+    let original = secure::file_name(&source.path).io_context("admit the cleanup source name")?;
     let quarantine = quarantine_name(receipt);
     if intent.removing && absent(&source.namespace, &quarantine)? {
         if !absent(&source.namespace, original)? {
@@ -679,9 +667,7 @@ fn cleanup_with_barrier(
                 "source name changed during removal reconciliation",
             ));
         }
-        if !secure::is_unlinked(&source.file)
-            .map_err(|e| io_error("inspect retained source unlink state", e))?
-        {
+        if !secure::is_unlinked(&source.file).io_context("inspect retained source unlink state")? {
             return Err(StorageError::conflict(
                 "captured source remains linked outside cleanup names",
             ));
@@ -699,10 +685,9 @@ fn cleanup_with_barrier(
     source
         .namespace
         .sync()
-        .map_err(|e| io_error("persist the captured cleanup source", e))?;
+        .io_context("persist the captured cleanup source")?;
     verify_destination(inner, &lock.namespace, receipt, Some(destination))?;
-    lock.verify()
-        .map_err(|e| io_error("revalidate the cleanup lock", e))?;
+    lock.verify().io_context("revalidate the cleanup lock")?;
     // Persist the exact verified capture phase before unlinking it. Only this
     // phase permits a later absent-name retry to acknowledge removal.
     pending.removing = true;
@@ -711,7 +696,7 @@ fn cleanup_with_barrier(
     #[cfg(test)]
     tests::after_removing_ledger();
     lock.verify()
-        .map_err(|e| io_error("verify the committed cleanup lock", e))?;
+        .io_context("verify the committed cleanup lock")?;
     verify_destination(inner, &lock.namespace, receipt, Some(destination))?;
     // All fallible ledger/publication work precedes the final exact-object,
     // permissions and byte check. Retain mismatches without unlink or restore.
@@ -719,7 +704,7 @@ fn cleanup_with_barrier(
     source
         .namespace
         .remove(&quarantine)
-        .map_err(|e| io_error("remove the verified import source", e))?;
+        .io_context("remove the verified import source")?;
     finish_removal(
         inner,
         &lock.namespace,
@@ -737,8 +722,8 @@ fn capture_source(source: &Source, original: &Path, quarantine: &Path) -> Result
             if let Err(error) = verify_source(source, original) {
                 // Unlink only the reservation this call created: a name that
                 // now resolves to another object is left for its owner.
-                let reserved = secure::identity(&file)
-                    .map_err(|e| io_error("identify the cleanup reservation", e))?;
+                let reserved =
+                    secure::identity(&file).io_context("identify the cleanup reservation")?;
                 drop(file);
                 let still_reserved = source
                     .namespace
@@ -750,7 +735,7 @@ fn capture_source(source: &Source, original: &Path, quarantine: &Path) -> Result
                     source
                         .namespace
                         .remove(quarantine)
-                        .map_err(|e| io_error("remove unused cleanup reservation", e))?;
+                        .io_context("remove unused cleanup reservation")?;
                 }
                 return Err(error);
             }
@@ -758,7 +743,7 @@ fn capture_source(source: &Source, original: &Path, quarantine: &Path) -> Result
             source
                 .namespace
                 .replace(original, quarantine)
-                .map_err(|e| io_error("capture the cleanup source", e))?;
+                .io_context("capture the cleanup source")?;
         }
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
         Err(error) => return Err(io_error("reserve the cleanup source quarantine", error)),
@@ -772,11 +757,11 @@ fn capture_source(source: &Source, original: &Path, quarantine: &Path) -> Result
             source
                 .namespace
                 .remove(quarantine)
-                .map_err(|e| io_error("remove restored capture link", e))?;
+                .io_context("remove restored capture link")?;
             source
                 .namespace
                 .sync()
-                .map_err(|e| io_error("persist restored source capture", e))?;
+                .io_context("persist restored source capture")?;
         }
         return Err(error);
     }

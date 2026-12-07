@@ -721,6 +721,90 @@ async fn native_watch_errors_emit_only_a_terminal_backend_category() {
 }
 
 #[tokio::test]
+async fn a_native_watch_that_ends_frees_its_slot_without_a_signal() {
+    let base = memory_storage(&Scope::new("watch-ended").unwrap());
+    let source = Arc::new(watching_fake::Source::default());
+    let docs = Arc::new(watching_fake::Docs {
+        inner: base.documents().clone(),
+        source: source.clone(),
+        fail_open: false,
+    });
+    let storage = Storage::new(
+        docs,
+        base.streams().clone(),
+        base.kv().clone(),
+        base.blobs().clone(),
+        base.queues().clone(),
+        base.secrets().clone(),
+    );
+    let server = StorageServer::new(storage);
+    let mut signals = server.signals.subscribe();
+    let opened = server
+        .handle(
+            Admission::Private,
+            "Documents",
+            "WatchOpen",
+            json!({"collection":"items","filter":{"op":"all"},"interval_ms":100}),
+        )
+        .await
+        .unwrap();
+    let id: String = serde_json::from_value(opened["watch_id"].clone()).unwrap();
+    source.0.lock().unwrap()[0].send(Ok(None)).unwrap();
+    for _ in 0..100 {
+        if server.open_watches() == 0 {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(server.open_watches(), 0);
+    assert!(signals.try_recv().is_err());
+    assert_eq!(
+        kind(&server, "Documents", "WatchClose", json!({"watch_id":id})).await,
+        StorageKind::NotFound
+    );
+}
+
+#[tokio::test]
+async fn a_poisoned_watch_registry_fails_closed_before_opening_a_native_watch() {
+    let base = memory_storage(&Scope::new("watch-poisoned").unwrap());
+    let source = Arc::new(watching_fake::Source::default());
+    let docs = Arc::new(watching_fake::Docs {
+        inner: base.documents().clone(),
+        source: source.clone(),
+        fail_open: false,
+    });
+    let storage = Storage::new(
+        docs,
+        base.streams().clone(),
+        base.kv().clone(),
+        base.blobs().clone(),
+        base.queues().clone(),
+        base.secrets().clone(),
+    );
+    let server = StorageServer::new(storage);
+    let registry = Arc::clone(&server.watches);
+    let _ = std::thread::spawn(move || {
+        let _held = registry.lock().unwrap();
+        panic!("poison the watch registry");
+    })
+    .join();
+    assert!(server.watches.is_poisoned());
+
+    assert_eq!(
+        kind(
+            &server,
+            "Documents",
+            "WatchOpen",
+            json!({"collection":"items","filter":{"op":"all"},"interval_ms":100}),
+        )
+        .await,
+        StorageKind::Backend
+    );
+    assert!(source.0.lock().unwrap().is_empty());
+    assert_eq!(server.open_watches(), 0);
+}
+
+#[tokio::test]
 async fn watch_registry_enforces_its_per_binding_capacity() {
     let base = memory_storage(&Scope::new("watch-capacity").unwrap());
     let docs = Arc::new(watching_fake::Docs {

@@ -7,9 +7,7 @@ use serde::{Deserialize, Deserializer, Serializer};
 use serde_json::Value;
 
 pub(crate) fn serialize<S: Serializer>(document: &Value, serializer: S) -> Result<S::Ok, S::Error> {
-    let text = serde_json::to_string(document)
-        .map_err(|_| serde::ser::Error::custom("inline document serialization failed"))?;
-    serializer.serialize_str(&text)
+    serializer.collect_str(document)
 }
 
 pub(crate) fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Value, D::Error> {

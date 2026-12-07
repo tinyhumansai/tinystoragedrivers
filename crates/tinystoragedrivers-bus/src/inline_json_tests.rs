@@ -13,7 +13,10 @@ fn nested_stream_shaped_business_data_roundtrips_as_inline_text() {
     };
     let wire = serde_json::to_value(&request).unwrap();
     assert_eq!(wire["document_id"], "index");
-    assert!(wire["document_json"].is_string());
+    assert_eq!(
+        wire["document_json"].as_str(),
+        Some(serde_json::to_string(&document).unwrap().as_str())
+    );
     assert_eq!(
         serde_json::from_value::<PutRequest>(wire).unwrap().doc,
         document

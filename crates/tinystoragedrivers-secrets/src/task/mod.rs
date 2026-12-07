@@ -41,6 +41,17 @@ pub(crate) fn io_error(what: &str, error: std::io::Error) -> StorageError {
     mapped.with_source(error)
 }
 
+/// Name the operation behind a failed I/O call, mapped by [`io_error`].
+pub(crate) trait IoContext<T> {
+    fn io_context(self, what: &str) -> Result<T>;
+}
+
+impl<T> IoContext<T> for std::io::Result<T> {
+    fn io_context(self, what: &str) -> Result<T> {
+        self.map_err(|error| io_error(what, error))
+    }
+}
+
 #[cfg(test)]
 #[path = "mod_tests.rs"]
 mod tests;

@@ -1454,6 +1454,37 @@ async fn resealing_a_marker_with_a_missing_blob_reports_corruption() {
 }
 
 #[tokio::test]
+async fn a_handle_without_the_blob_adapter_cannot_read_a_sealed_stream() {
+    let Ok(uri) = std::env::var("TSD_MONGO_URL") else {
+        return;
+    };
+    let connection = test_connection(&uri, "tsd26_sealed_without_blobs").await;
+    let scope = Scope::new("scope-a").unwrap();
+    let sealer = MongoStreams::new(connection.clone(), scope.clone())
+        .with_blob_store(Arc::new(TestBlobs::default()));
+    sealer
+        .append("events", serde_json::json!("payload"))
+        .await
+        .unwrap();
+    sealer.seal("events").await.unwrap();
+
+    let reader = MongoStreams::new(connection.clone(), scope);
+    assert_eq!(
+        reader
+            .read_window("events", 0, 10)
+            .await
+            .unwrap_err()
+            .kind(),
+        tinystoragedrivers_types::ErrorKind::Unsupported(Capability::StreamSeal)
+    );
+    assert_eq!(
+        sealer.read_window("events", 0, 10).await.unwrap()[0].value,
+        serde_json::json!("payload")
+    );
+    connection.database().drop().await.unwrap();
+}
+
+#[tokio::test]
 async fn standalone_truncation_reports_malformed_segment_values() {
     let Ok(uri) = std::env::var("TSD_MONGO_URL") else {
         return;

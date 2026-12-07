@@ -41,6 +41,24 @@ fn failing_shares_its_plan_across_clones() {
     );
 }
 
+#[test]
+fn a_default_plan_is_inactive_until_a_wrapper_arms_the_shared_schedule() {
+    let plan = FaultPlan::default();
+    for _ in 0..3 {
+        assert!(plan.check("get").is_ok());
+    }
+    let wrapper = Failing::with_plan(std::sync::Arc::new(()), plan.clone());
+    plan.fail_nth(1, tinystoragedrivers_types::ErrorKind::Conflict);
+    assert_eq!(
+        wrapper
+            .faults
+            .check("get")
+            .expect_err("caller armed the plan")
+            .kind(),
+        tinystoragedrivers_types::ErrorKind::Conflict
+    );
+}
+
 #[tokio::test]
 async fn failing_call_injects_before_delegating_and_then_passes_through() {
     let wrapper = Failing::new(std::sync::Arc::new(()));

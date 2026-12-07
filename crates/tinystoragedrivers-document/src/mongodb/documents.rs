@@ -113,7 +113,7 @@ impl MongoDocuments {
                 .find_one(filter.clone())
                 .session(&mut *session)
                 .await
-                .map_err(|error| transaction_error("read a write condition", error))?
+                .in_transaction("read a write condition")?
                 .ok_or_else(|| StorageError::conflict("write condition document is absent"))?;
             let now_ms = (self.clock)();
             let row = decode(&record)?
@@ -146,7 +146,7 @@ impl MongoDocuments {
                 )
                 .session(&mut *session)
                 .await
-                .map_err(|error| transaction_error("hold a write condition", error))?;
+                .in_transaction("hold a write condition")?;
             if touched.matched_count != 1 {
                 return Err(StorageError::conflict("write condition changed"));
             }
@@ -610,9 +610,10 @@ impl DocumentStore for MongoDocuments {
                 .await;
             return match result {
                 Ok(version) => {
-                    session.commit_transaction().await.map_err(|error| {
-                        transaction_error("commit a conditioned document write", error)
-                    })?;
+                    session
+                        .commit_transaction()
+                        .await
+                        .in_transaction("commit a conditioned document write")?;
                     Ok(version)
                 }
                 Err(error) => {
@@ -654,9 +655,10 @@ impl DocumentStore for MongoDocuments {
                 .await;
             return match result {
                 Ok(removed) => {
-                    session.commit_transaction().await.map_err(|error| {
-                        transaction_error("commit a conditioned document delete", error)
-                    })?;
+                    session
+                        .commit_transaction()
+                        .await
+                        .in_transaction("commit a conditioned document delete")?;
                     Ok(removed)
                 }
                 Err(error) => {
@@ -860,7 +862,7 @@ impl DocumentStore for MongoDocuments {
                     .find_one(doc! {"_id": self.scoped_id(&dependency.id)})
                     .session(&mut session)
                     .await
-                    .map_err(|error| transaction_error("validate a batch dependency", error))?;
+                    .in_transaction("validate a batch dependency")?;
                 let current = record
                     .as_ref()
                     .map(decode)
@@ -884,7 +886,7 @@ impl DocumentStore for MongoDocuments {
                 session
                     .commit_transaction()
                     .await
-                    .map_err(|error| transaction_error("commit a document transaction", error))?;
+                    .in_transaction("commit a document transaction")?;
                 Ok(results)
             }
             Err(error) => {
@@ -975,10 +977,10 @@ impl DocumentStore for MongoDocuments {
                     .find(doc! {SCOPE: self.scope.as_str(), DELETED: {"$ne": true}})
                     .session(&mut session)
                     .await
-                    .map_err(|error| transaction_error("read documents to drop a collection", error))?;
+                    .in_transaction("read documents to drop a collection")?;
                 while let Some(record) = cursor.next(&mut session).await {
                     let record = record
-                        .map_err(|error| transaction_error("read documents to drop a collection", error))?;
+                        .in_transaction("read documents to drop a collection")?;
                     let id = record
                         .get_str(KEY)
                         .map_err(|_| StorageError::serialization("stored document has no key"))?;
@@ -992,7 +994,7 @@ impl DocumentStore for MongoDocuments {
                         )
                         .session(&mut session)
                         .await
-                        .map_err(|error| transaction_error("drop scoped documents", error))?;
+                        .in_transaction("drop scoped documents")?;
                     if result.matched_count != 1 {
                         return Err(StorageError::conflict("document changed during collection drop"));
                     }
@@ -1001,9 +1003,10 @@ impl DocumentStore for MongoDocuments {
             }
             .await;
             return match result {
-                Ok(()) => session.commit_transaction().await.map_err(|error| {
-                    transaction_error("commit a conditioned collection drop", error)
-                }),
+                Ok(()) => session
+                    .commit_transaction()
+                    .await
+                    .in_transaction("commit a conditioned collection drop"),
                 Err(error) => {
                     let _ = session.abort_transaction().await;
                     Err(error)
@@ -1239,6 +1242,16 @@ fn transaction_error(operation: &'static str, error: mongodb::error::Error) -> S
         StorageError::conflict("document transaction conflicted").with_source(error)
     } else {
         mongo_error(operation)(error)
+    }
+}
+
+trait InTransaction<T> {
+    fn in_transaction(self, operation: &'static str) -> Result<T>;
+}
+
+impl<T> InTransaction<T> for mongodb::error::Result<T> {
+    fn in_transaction(self, operation: &'static str) -> Result<T> {
+        self.map_err(|error| transaction_error(operation, error))
     }
 }
 

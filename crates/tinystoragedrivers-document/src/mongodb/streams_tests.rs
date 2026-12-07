@@ -56,3 +56,16 @@ async fn invalid_names_and_unrepresentable_appends_fail_before_database_io() {
         tinystoragedrivers_types::ErrorKind::Serialization
     );
 }
+
+#[test]
+fn a_non_transient_stream_transaction_failure_is_unavailable_and_names_the_step() {
+    let error = Err::<(), _>(mongodb::error::Error::custom("private driver detail"))
+        .in_stream_transaction("commit a stream seal")
+        .unwrap_err();
+    assert_eq!(
+        error.kind(),
+        tinystoragedrivers_types::ErrorKind::Unavailable
+    );
+    assert_eq!(error.message(), "MongoDB failed to commit a stream seal");
+    assert!(!error.to_string().contains("private driver detail"));
+}

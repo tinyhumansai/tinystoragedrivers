@@ -48,3 +48,20 @@ fn transient_io_errors_are_unavailable() {
     assert_eq!(error.message(), "could not read secrets");
     assert!(std::error::Error::source(&error).is_some());
 }
+
+#[test]
+fn io_context_names_the_operation_and_keeps_the_transient_kind() {
+    let error = Err::<(), _>(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+        .io_context("open the lock file")
+        .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Backend);
+    assert_eq!(error.message(), "could not open the lock file");
+    assert!(std::error::Error::source(&error).is_some());
+
+    let error = Err::<(), _>(std::io::Error::from(std::io::ErrorKind::Interrupted))
+        .io_context("flush the published file")
+        .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Unavailable);
+
+    assert_eq!(Ok::<_, std::io::Error>(3).io_context("read").unwrap(), 3);
+}

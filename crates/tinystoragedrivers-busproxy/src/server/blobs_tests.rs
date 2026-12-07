@@ -188,3 +188,42 @@ fn inline_get_rejects_metadata_and_body_length_mismatch() {
     };
     assert_eq!(validate_inline_blob(&meta, b"four"), Err(invalid()));
 }
+
+#[tokio::test]
+async fn a_streamed_put_with_a_ttl_takes_the_expiring_write() {
+    use tinystoragedrivers_api::Storage;
+    let request = || wire::PutBlobStreamRequest {
+        key: "expiring".into(),
+        len: 3,
+        content_type: None,
+        ttl_ms: Some(60_000),
+    };
+    let body =
+        || -> BlobBody { Box::pin(Chunks(VecDeque::from([Ok(Bytes::from_static(b"abc"))]))) };
+    let base = tinystoragedrivers_testkit::memory_storage(
+        &tinystoragedrivers_types::Scope::new("ttl-stream").unwrap(),
+    );
+    let stored = StorageServer::new(base.clone())
+        .put_stream(request(), body())
+        .await
+        .unwrap();
+    assert_eq!(stored.len, 3);
+    assert_eq!(
+        base.blobs().get("expiring").await.unwrap().unwrap().bytes,
+        b"abc"
+    );
+
+    let without_ttl = Storage::new(
+        base.documents().clone(),
+        base.streams().clone(),
+        base.kv().clone(),
+        std::sync::Arc::new(ReplacedBlob { head_len: 3 }),
+        base.queues().clone(),
+        base.secrets().clone(),
+    );
+    let refused = StorageServer::new(without_ttl)
+        .put_stream(request(), body())
+        .await
+        .unwrap_err();
+    assert_eq!(refused.kind, wire::StorageKind::Unsupported);
+}

@@ -276,3 +276,7 @@ pub(crate) fn open_append(path: &Path) -> Result<File> {
         .and_then(require_regular)
         .map_err(io_error("open a stream file"))
 }
+
+#[cfg(test)]
+#[path = "fsio_tests.rs"]
+mod tests;

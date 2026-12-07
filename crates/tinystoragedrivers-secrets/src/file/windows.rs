@@ -18,6 +18,22 @@ use windows_permissions::{
     wrappers,
 };
 
+trait OrDenied<T> {
+    fn or_denied(self, message: &'static str) -> io::Result<T>;
+}
+
+impl<T> OrDenied<T> for Option<T> {
+    fn or_denied(self, message: &'static str) -> io::Result<T> {
+        self.ok_or_else(|| denied(message))
+    }
+}
+
+impl<T, E> OrDenied<T> for Result<T, E> {
+    fn or_denied(self, message: &'static str) -> io::Result<T> {
+        self.map_err(|_| denied(message))
+    }
+}
+
 pub(super) struct Namespace {
     pins: Vec<(PathBuf, File, Identity)>,
     pub(super) path: PathBuf,
@@ -51,7 +67,7 @@ impl Namespace {
             Some(&mut flags),
             Some(&mut fs_name),
         )
-        .map_err(|_| denied("cannot admit namespace volume"))?;
+        .or_denied("cannot admit namespace volume")?;
         if fs_name != "NTFS" || !flags.has(winsafe::co::FILE_VOL::PERSISTENT_ACLS) {
             return Err(denied("unsupported namespace volume"));
         }
@@ -86,7 +102,7 @@ impl Namespace {
         self.pins
             .last()
             .map(|(_, _, id)| *id)
-            .ok_or_else(|| denied("missing namespace authority"))
+            .or_denied("missing namespace authority")
     }
 
     pub(super) fn verify(&self) -> io::Result<()> {
@@ -220,15 +236,11 @@ pub(super) fn verify_file(file: &File) -> io::Result<()> {
     if sd.owner().map(sid_text).transpose()?.as_deref() != Some(&user) {
         return Err(denied("secret file owner is unsafe"));
     }
-    let acl = sd
-        .dacl()
-        .ok_or_else(|| denied("secret file dacl is absent"))?;
+    let acl = sd.dacl().or_denied("secret file dacl is absent")?;
     if acl.len() != 1 {
         return Err(denied("secret file dacl is unsafe"));
     }
-    let ace = acl
-        .get_ace(0)
-        .ok_or_else(|| denied("secret file ace is absent"))?;
+    let ace = acl.get_ace(0).or_denied("secret file ace is absent")?;
     if ace.ace_type() != AceType::ACCESS_ALLOWED_ACE_TYPE
         || ace.flags().contains(AceFlags::InheritOnly)
         || ace.mask().bits() != 0x001f_01ff
@@ -259,20 +271,16 @@ fn verify_directory(file: &File, user: &str) -> io::Result<()> {
         .owner()
         .map(sid_text)
         .transpose()?
-        .ok_or_else(|| denied("namespace owner is absent"))?;
+        .or_denied("namespace owner is absent")?;
     if !trusted(&owner, user) {
         return Err(denied("namespace owner is unsafe"));
     }
-    let acl = sd
-        .dacl()
-        .ok_or_else(|| denied("namespace dacl is absent"))?;
+    let acl = sd.dacl().or_denied("namespace dacl is absent")?;
     if acl.len() == 0 {
         return Err(denied("namespace dacl is empty"));
     }
     for index in 0..acl.len() {
-        let ace = acl
-            .get_ace(index)
-            .ok_or_else(|| denied("namespace ace is absent"))?;
+        let ace = acl.get_ace(index).or_denied("namespace ace is absent")?;
         if ace.ace_type() != AceType::ACCESS_ALLOWED_ACE_TYPE {
             return Err(denied("unsupported namespace acl"));
         }
@@ -283,7 +291,7 @@ fn verify_directory(file: &File, user: &str) -> io::Result<()> {
             .sid()
             .map(sid_text)
             .transpose()?
-            .ok_or_else(|| denied("namespace ace identity is absent"))?;
+            .or_denied("namespace ace identity is absent")?;
         if !trusted(&sid, user) && ace.mask().bits() & 0x500d_0152 != 0 {
             return Err(denied("namespace permits foreign mutation"));
         }
@@ -308,32 +316,26 @@ fn current_user() -> io::Result<String> {
     }
     let token = winsafe::HPROCESS::GetCurrentProcess()
         .OpenProcessToken(winsafe::co::TOKEN::QUERY)
-        .map_err(|_| denied("cannot inspect effective user"))?;
+        .or_denied("cannot inspect effective user")?;
     let winsafe::TokenInfo::User(user) = token
         .GetTokenInformation(winsafe::co::TOKEN_INFORMATION_CLASS::User)
-        .map_err(|_| denied("cannot inspect effective user"))?
+        .or_denied("cannot inspect effective user")?
     else {
         return Err(denied("effective user is absent"));
     };
-    winsafe::ConvertSidToStringSid(
-        user.User
-            .Sid()
-            .ok_or_else(|| denied("effective user is absent"))?,
-    )
-    .map_err(|_| denied("cannot inspect effective user"))
+    winsafe::ConvertSidToStringSid(user.User.Sid().or_denied("effective user is absent")?)
+        .or_denied("cannot inspect effective user")
 }
 
 fn sid_text(sid: &Sid) -> io::Result<String> {
     wrappers::ConvertSidToStringSid(sid)?
         .into_string()
-        .map_err(|_| denied("invalid native identity"))
+        .or_denied("invalid native identity")
 }
 
 fn valid_leaf(name: &Path) -> io::Result<()> {
     super::secure::leaf(name)?;
-    let value = name
-        .to_str()
-        .ok_or_else(|| denied("invalid native file name"))?;
+    let value = name.to_str().or_denied("invalid native file name")?;
     if value.contains([':', '\\', '/', '<', '>', '"', '|', '?', '*', '\0'])
         || value.ends_with(['.', ' '])
     {
@@ -342,7 +344,7 @@ fn valid_leaf(name: &Path) -> io::Result<()> {
     let stem = value
         .split('.')
         .next()
-        .ok_or_else(|| denied("invalid native file name"))?
+        .or_denied("invalid native file name")?
         .to_ascii_uppercase();
     if matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
         || ((stem.starts_with("COM") || stem.starts_with("LPT"))
